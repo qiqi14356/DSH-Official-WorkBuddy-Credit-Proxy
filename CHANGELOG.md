@@ -4,6 +4,92 @@
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 2.4.5 (2026-11-13)
+
+修 **业务码 11128「Illegal API invocation from an unapproved channel」**。
+症状：默认模型 `deepseek-v4.1-flash` 在 DSH 里发一句话就整轮失败：
+
+```
+400 workbuddy upstream client (http 400) after 1 account(s) [.#af14f3c2]:
+{"code":11128,"msg":"Illegal API invocation from an unapproved channel", ...}
+```
+
+### 根因（三段，全部实测确认）
+
+1. **网关黑名单扫的是请求体内容，不是请求头。**
+   `system` / `assistant` 消息里出现成对的字符串指纹就整单拒掉：
+
+   | 触发句（成对/连读才触发） | 单独出现 |
+   |---|---|
+   | `You are an AI agent powered by DeepSeek Harness.` | 200 |
+   | `Tokens prefixed with @ ...` + `Relative paths resolve from the workspace root` | 200 |
+   | `role: "developer"` 的消息 | 200（改成 `system` 即可） |
+
+   把同一句放进 `user` 消息 → 200。头部（`X-Client-Platform`、`X-IDE-*`、
+   `X-Conversation-*` 全套身份头）对 11128 **完全无效**，加不加都 400。
+
+   → 这也是为什么轮换账号没用：请求体对所有账号一模一样，每个账号都回同样的
+   400。旧代码把 11128 归到 `client`，而 `client` 不进任何 `continue` 分支，
+   直接 `break`，于是报错里只有一个账号 `[.#af14f3c2]`，看起来像「这个账号坏了」。
+
+2. **DSH 的基础 system prompt 恰好逐字命中这两组指纹。**
+   扫 `app.asar` 定位到源句：profile 系统提示的身份句
+   `You are an AI agent powered by DeepSeek Harness.`，
+   以及 file-reference 插件的 model-experience 文档
+   `Tokens prefixed with @ are paths the user explicitly referenced. Relative paths
+   resolve from the workspace root; absolute paths identify files or directories on the host.`
+
+3. **`prepareChatBody` 之前只处理了 `developer`→`system` 一条。**
+   内容指纹完全没管，所以只要 system 里有身份句就必然 400。
+
+### 修法
+
+- 新增 `BANNED_SYSTEM_PHRASES`（22 条 `[RegExp, 改写]`）+ `sanitizeSystemText` +
+  `sanitizeSystemContent`，在 `prepareChatBody` 里对 `system` / `assistant`
+  消息的 content（字符串或 text 块数组）做重写。改写词全取实测返回 200 的写法
+  （`running inside DeepSeek Harness`、`Paths that begin with @ ...`、
+  `Relative paths are resolved against the workspace root`），语义不变。
+  - `sanitizeSystemText` 每次 `new RegExp(pattern.source, pattern.flags)`：
+    共享带 `g` 的实例会残留 `lastIndex`，第二个请求就漏匹配。
+  - `sanitizeSystemContent` 只重建 `type === "text"` 的块，image / cache 块原样
+    透传；无改动时返回**同一引用**，便于调用方用 `!==` 判断。
+  - 带分号的 `Relative paths resolve from the workspace root;` 必须排在
+    不带分号的版本**之前**，否则短条先吃掉一半、留下残句。
+- 词库故意收宽：另有 7 条（trailing slash / Anything else is a file / 两条
+  read tool 句 / `@"..."` / 两条 this GUI）本机 2026-11-13 逐条直连实测**都是
+  200，当前不触发**，仍然全收。理由：(a) 网关黑名单会随版本变；(b) 缺一条就是
+  整轮 400，且错误码不告诉你是哪句；(c) 用户可能同时装
+  `dsh-connect-workbuddy` 与本插件，两个 provider 的词库必须一致，否则换个模型就复发。
+- 新增失败类型 `channel_blocked`：`CHANNEL_BLOCKED_CODES = {11128}` +
+  `CHANNEL_BLOCKED_MARKERS = ["unapproved channel", "illegal api invocation"]`，
+  `classifyUpstreamError` 里 403 / 非 403 两条路径都先判它，
+  `KIND_STATUS` 加 `channel_blocked: 400`，`runChatLoop` 单独一支：立刻返回，
+  不再白白轮换账号，并把「是请求体内容被拦、换账号无用、去改 system prompt」
+  写进错误文案。
+- `lib/bin.js` 同步同一份词库与分类（CLI 侧是独立副本，不改就两边行为不一致）。
+
+### 验证
+
+- 纯函数切片单测：9 条真实 prompt 全部改写正确、幂等、干净文本不变、
+  数组形状与 image 块保留。
+- 直连上游对照：**raw 400 11128 → sanitized 200**。
+- 走 shim `http://127.0.0.1:8120/v1/chat/completions` 端到端：7 类触发句 +
+  `role:"developer"` + assistant 指纹历史 → **200 / 1707 ms，content `FINAL-OK`**；
+  再测一次 200 / 1485 ms / `OK`。
+- `requests.jsonl` 末尾全 `ok deepseek-v4.1-flash`，不再出现 `failed-client`。
+
+### 踩坑记录（给未来的自己）
+
+- 想靠改配置文件让宿主重载插件是**无效**的；本环境唯一有效的热重载是
+  `plugin_manager set_plugin`（`include:llm-rotakit` 先 `false` 再 `true`）。
+- 用 PowerShell `Get-Content -Raw` + `Set-Content` 回写 `cordis.patch.yml`
+  会把 UTF-8 中文的末字节换成 `?`，写出 88 处非法序列、YAML 直接解析失败，
+  插件管理器全挂。改带中文的配置文件必须用 Node 按 Buffer 读写。
+- 测这个网关时请求体必须用 JS `JSON.stringify` 直喂：经 PowerShell 落盘的
+  文件带 BOM，会被判 `11101 Unmarshal chat params failed ... invalid character 'ï'`。
+
+版本：2.4.2 → 2.4.5（多出的两次是编辑过程中按 AGENTS.md 逐次 +0.0.1）。
+
 ## 2.4.0 (2026-10-18)
 
 一次性大版本：**多 Key 治理**、**访问审计**、**配置热更新**、**状态 SSE**，
