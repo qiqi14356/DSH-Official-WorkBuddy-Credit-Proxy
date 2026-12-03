@@ -4,6 +4,230 @@
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 2.4.7 (2026-12-03)
+
+这一版修 **`code 11128`**，而且推翻了 2.4.5 对它的全部归因。
+
+### 症状
+
+国际版（global）账号池 100% 失效：任何请求都返回
+
+```
+400 {"code":11128,"msg":"request illegal"}
+workbuddy gateway blocked this conversation (code 11128, "Illegal API invocation from an unapproved channel")
+```
+
+而国内（CN）池正常。卡片上显示的提示是 2.4.5 写的那句
+「The usual cause is the system prompt containing a phrase the gateway blacklists」，
+**这句话是错的**，它把排查方向引到了改提示词上。
+
+### 根因：11128 是两道**互斥**的校验，不是一道
+
+实测（2026-12-03，14 个账号逐个直连，脚本见提交说明）：
+
+| 网关 | 校验类型 | 触发条件 | 解法 |
+|---|---|---|---|
+| `www.workbuddy.ai`（global） | **请求头** | 缺 `X-Conversation-ID` / `X-Conversation-Request-ID` / `X-Conversation-Message-ID` 三个头 | 补上即通 |
+| `copilot.tencent.com`（CN） | **正文内容** | system 里出现 `You are an AI agent` + 品牌名的连读形态 | 按句改写 |
+
+#### 根因 A：global 缺三个会话头（100% 失效的真因）
+
+`chatHeaders()` 只发 Accept / X-Requested-With / Origin / Referer / UA +
+Content-Type / Authorization / X-User-Id / X-Domain / X-Product，
+**从来没有发过 `X-Conversation-*` 三件套**。
+
+补上之后（同一份 body，4 个 global 账号）：
+
+```
+不带三件套   qqi56794 400 / mfan6252 400 / qiqi14356 400 / 琦琦 400
+带三件套     qqi56794 429(6004 额度限流) / mfan6252 200 / qiqi14356 200 / 琦琦 200
+```
+
+三个必须**同时**在场：只补 `X-Conversation-ID` 仍然 400。
+上游**不校验值的来源**——任何合法 UUID 都收，每次现生成即可。
+
+补充观察：带三件套但首条不是 system 时，错误码仍是 11128，但 `msg` 变成
+`first message is not system prompt` —— 同一个码背后是两道门，0.0.1 版之前
+把它们混成一句「content refusal」是误判。
+
+#### 根因 B：CN 的改写表把品牌名留在了原地
+
+2.4.5 新增的 22 条表里，命中的那几条**改写目标自己就含品牌名**：
+
+```
+[/You are an AI agent powered by DeepSeek Harness/gi,
+ "You are an AI agent running inside DeepSeek Harness"]   ← 改完仍是 You are an AI agent + 品牌名
+[/powered by DeepSeek Harness/gi,
+ "running inside DeepSeek Harness"]                       ← 同上
+```
+
+单句隔离实测（同一账号，一次只换 system 一句）：
+
+```
+You are a helpful assistant.                                        200
+You are an AI agent powered by DeepSeek Harness.                    400
+You are an AI agent running inside DeepSeek Harness.                400  ← rotakit 改写后的结果
+You are an AI agent running inside this harness.                    200
+You are a coding assistant.                                         200
+This assistant runs inside the DeepSeek Harness environment.        200
+```
+
+品牌词**单独**出现是安全的（`DeepSeek Harness.` / `I run inside DeepSeek Harness.`
+/ `running inside DeepSeek Harness` 全部 200）。命中的是
+**`You are an AI agent` + 品牌名的连读形态**。
+所以「把品牌名换掉」这个方向从一开始就是错的——2.4.5 的 CHANGELOG 写
+「raw 400 → sanitized 200」，那条对照现在已不成立（网关规则变了）。
+
+### 修法
+
+1. 新增 `chatGateHeaders()`，返回三个每次现生成的 UUID：
+   `X-Conversation-ID` / `X-Conversation-Request-ID` / `X-Conversation-Message-ID`。
+   接到 `completeChat()`、`chatStream()`、`openConversation()` 三处。
+   `openConversation` 的 `conversationId` 原来是非 UUID 形状的
+   `wb2auto-conv-<base36>-<rand>`，改成 `randomUUID()` 与三件套对齐。
+2. 22 条表的替换目标改成**不含品牌名、且不以 `You are an AI agent` 开头**的形态：
+   `You are a coding assistant running in this environment` /
+   `running in this environment` / `through this graphical interface` / `the graphical interface`。
+3. 删掉 `channel_blocked` 分支里那句误导文案，换成 `channelBlockedHint(msg)` 分诊：
+   按上游 `msg` 分别给「首条不是 system」「请求形状不对」「内容被拒」「头已发齐仍被拒」四种解释。
+
+### 验证（全部真跑，非推断）
+
+```
+node --check lib/index.js                                     PASS
+chatGateHeaders()  —— 三个值均为合法 UUIDv4，每次调用都不同    PASS
+channelBlockedHint() —— 四种输入分流正确                       PASS
+真实 DSH system prompt 改写后残留品牌词检查                     全部 cleared
+```
+
+端到端（同一份 592 字符真实 system prompt + 1 个 tool，账号 qiqi14356）：
+
+```
+BEFORE (no gate headers)   400  316ms  code=11128 msg=request illegal
+AFTER  (gate headers)      200 1012ms  data: {"id":"ccb5052d-...","model":"deepseek-v4.1-flash"}
+```
+
+双区域（803 字符 system，含中文段落）：
+
+```
+GLOBAL qiqi14356  [raw + gate]   200 1364ms
+GLOBAL qiqi14356  [clean + gate] 200  714ms
+CN 四个账号        raw  400 全部 → clean 200 全部（4/4）
+```
+
+### 没有修的部分（明确记录）
+
+- 国际版账号如果**本身被限流**（`code 6004`），11128 会让位给 6004，这不是本插件能修的。
+- `includeRuntimeContext` 仍是宿主注入的一部分，本插件不碰宿主的 system prompt。
+- 三件套头对 **CN 网关完全无用**（CN 不看头、只看内容），不要以为加了头就能解 CN 的 11128。
+
+## 2.4.6 (2026-11-26)
+
+这一版**只做一件事**：把 `dsh-connect-workbuddy` 5.31.8 里已经验证过的
+几处上游适配搬过来，修掉 RotaKit 在本机反复踩到的四类失败。没有任何新功能。
+
+### 1. 红字 `UNSUPPORTED_REASONING_EFFORT`（本版最重要）
+
+症状：
+
+```
+provider "workbuddy-xdpool" model "deepseek-v4.1-flash"
+does not support reasoning effort "high"
+```
+
+请求根本没发出去 —— 既没有上游错误，也没有可重试的东西，模型在
+`agent-default-model` 配了 `reasoningEffort: high` 的情况下完全不可用。
+
+根因在链路末端：`toModelInfo()` 只从 `model.reasoning.supportedEfforts`
+取档位，而**静态兜底表的条目一条都没写这个字段**。catalog 尚未落地
+（冷启动的头两秒、或上游 `/v2/enterprises/personal/models` 三次重试全败）
+的那段时间里 `thinkingLevelMap()` 返回 `undefined` → `toPiModel()` 发
+`reasoning: false` 且不带 `thinkingLevelMap` → DSH 的
+`getSupportedThinkingLevels()` 只剩 `["off"]` → `resolveReasoningLevel()`
+直接抛错。
+
+修法（借鉴 `workBuddyThinkingLevelMap`）：
+- 新增 `FALLBACK_REASONING`，给兜底表每一行补上它**实际声明**的档位与
+  `defaultEffort`，标注 `[实测]`（2026-11-26 用真实 token 直连上游抄下来）
+  与 `[推断]`（该 id 已被上游替换，只保证不本地报错）。
+- 兜底表补齐当前 live 目录里漏掉的 7 行：`hy4std` / `hy4flash-free` /
+  `hy4flash` / `glm-5.4` / `kimi-k3.1-pro` / `minimax-m3.1-flash` /
+  `mimo-v2.6-pro`。漏行的后果不是"少一个可选模型"，而是**用户选中它时
+  在 catalog 未落地的窗口里被 `visible()` 静默过滤掉**（本机
+  `modelSelectionCn.enabledModelIds` 里就有 `hy4flash-free`）。
+- **`off` 一律不给**（`map["off"] = null`）。`off` 一旦可选会成为所有
+  "未显式指定档位"请求的隐式默认，而 deepseek 系列对
+  `reasoning_effort: "off"` 回 `400 / 11133` —— 这是 connect-workbuddy
+  issue #83 踩过的坑（compaction 100% 失败）。
+- `toModelInfo()` 现在也透传上游的 `defaultEffort`：`space-bunny` 与
+  `minimax-m3.1-flash` 上游发的是 `max`，丢掉它等于每次让 pi-ai 自己猜。
+
+### 2. 工具定义被拒（11129 / 11133）
+
+DSH 用 zod 生成工具定义，第三方 bundle 与 MCP server 又各写各的
+JSON Schema 风味，上游 parser 只认 2020-12 的一小部分写法。一个不合规的
+定义会让**整条请求**被拒，用户看到的是"模型不回话"。
+
+移植 `normalizeToolSchemas` 全家 + xdpool 的 self-ref 环检测，覆盖：
+
+| 类别 | 处理 |
+|---|---|
+| draft-4 元组 `items` | 转 `prefixItems` + `items: {}`，`additionalItems` 并入后删除 |
+| 布尔 `exclusiveMinimum/Maximum` | 从兄弟边界推导数字形式，推不出就删键（放松而非编造） |
+| `required` 非数组 / 含重复 | 字符串按一个名字读，去重；其它类型丢弃 |
+| 外部 `$ref`（带 URI 部分） | 就地删除（上游解析不了）；`#/…` 内部引用保留 |
+| 关键字值类型写错 | `title: 1`、`minimum: "0"`、`allOf: {}`、`type: []`、`enum` 写成标量… 共 36 种实测写法，只删该关键字 |
+| `pattern` 里的 `\uD800`–`\uDFFF` | 删 `pattern`（REA MCP 的 260 个 schema 里只有这两个工具带它，实测单独触发 11129） |
+
+原则：只修上游明确不收的形状，且只动注解/约束类关键字，**不动结构**
+（`properties` / `required` / 任何 schema 值）。正确写法走完全程字节不变，
+prompt 前缀稳定，不伤缓存。
+
+### 3. `max_tokens` 输出预算地板 512
+
+README「七、请求链路」写着"低于 512 的预算会被抬高"，但
+`prepareChatBody` 里从来没有这段代码 —— 这是**承诺与实现的缺口**。
+
+实测（同一提示、只改 `max_tokens`，`deepseek-v4.1-flash`）：
+`16 → 1/6` 成功、`64 → 3/6`、`256 → 6/6`。低于地板时上游回
+`finish_reason: length` 且 `content` 完全为空，表现为"模型不说话"而不是
+一个能看懂的报错。现在 `max_tokens` 与 `max_completion_tokens` 都会抬到
+512（`0` 与非正数不动，那不是有效预算）。
+
+### 4. 池凭据写回目录与读取侧不一致
+
+`poolCredentialDir()` 原来只认 `%APPDATA%\CodeBuddyExtension\...`（Roaming），
+但**读取**侧走 `defaultDesktopAuthDirs()`：win32 上 Local 在前、Roaming 在后，
+而桌面端真正的 live 凭据文件 `workbuddy-desktop-ai.info` 在 **Local**。
+写入落在 Roaming，桌面端下次刷新的是 Local 那个 —— 读的人永远看不到写的
+人。现在顺序是：显式 `WORKBUDDY_AUTH_FILE` 的目录 → 含 live 文件的候选 →
+`defaultDesktopAuthDirs()[0]`，与读取侧同一套候选。
+
+### 5. 排队时延采样窗口 200 → 1000
+
+200 个样本在实测节奏下只覆盖一两个小时（11-26 当天 69 条请求里 p95 已达
+13.1s，而卡片自报 6.0s），样本一滚掉 p95 就退回"最近这一小段"，长尾看不见。
+1000 条足以覆盖一个工作日，内存代价可忽略。
+
+### 验证
+
+- `node --check lib/index.js` 通过；15,001 → 15,385 行，653,871 → 635,429 B。
+- 35 项断言全绿（兜底档位 / `thinkingLevelMap` 产出 / 与真实上游 17 条
+  cli 模型逐条对账 / schema 清洗 12 项 / 幂等与字节稳定 / `max_tokens`
+  地板 6 项 / `developer → system`）。
+- 与上游 live 目录对账：兜底表覆盖的 17 条，档位与 `defaultEffort`
+  逐条一致；唯一不声明档位的是 `mimo-v2.6-pro`（上游 `reasoning: {}`），
+  这是**故意留空**，选中它时不要配 `reasoningEffort`。
+
+### 已知未做
+
+- 11128 仍是 22 条固定句表。它按句匹配，上游换措辞就会漏 ——
+  connect-workbuddy 的做法是"字面表 + 形状正则表"两张一起上，
+  本版没有搬正则表（本机 22 条已覆盖当前 DSH 提示）。真正的根治不在插件
+  侧，而在宿主那五处提示词源文本。
+- 账号同步仍报 `sync: {"skipped":"no-source"}`：需要 wb-switch 工具的产物
+  `~/.wb-switch/accounts.json`，本机没有。
+
 ## 2.4.5 (2026-11-13)
 
 修 **业务码 11128「Illegal API invocation from an unapproved channel」**。

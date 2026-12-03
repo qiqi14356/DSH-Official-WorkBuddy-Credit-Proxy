@@ -78,10 +78,20 @@ function checkTopLevelMethods(root) {
 	if (!existsSync(file)) return;
 	const lines = readFileSync(file, "utf8").split(/\r?\n/);
 	const methodAtTop = /^(?:async\s+)?[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\{\s*$/;
+	// 控制流关键字也满足上面那条正则的形状（`for (...) {` 就是），
+	// 必须显式排除：注释里写了"控制流合法"，但正则没把这个承诺兑现，
+	// 于是 `for (const model of FALLBACK_WORKBUDDY_MODELS) {` 顶格必报假红。
+	// 2026-12-03 实测：2.4.6 原版 / .bak / 2.4.7 三个文件各命中同一条，
+	// 说明它报的是自己的毛病，不是被检对象的。见 AGENTS.md §六「假红」。
+	const CONTROL_FLOW = new Set([
+		"if", "for", "while", "switch", "catch", "with", "do", "else", "try",
+		"finally", "return", "typeof", "await", "yield", "function",
+	]);
 	for (let i = 0; i < lines.length; i += 1) {
 		const line = lines[i];
 		if (!methodAtTop.test(line)) continue;
 		const name = line.slice(0, line.indexOf("(")).replace(/^async\s+/, "").trim();
+		if (CONTROL_FLOW.has(name)) continue;
 		// `function` 关键字开头的行不匹配上面的正则，所以这里只会剩裸方法名。
 		fail(`lib/index.js:${i + 1} 有一个方法掉到了模块顶层：\`${name}()\` —— 通常是它上方的 class 被多余的 \`}\` 提前闭合了`);
 		notes.push(`  lib/index.js:${i + 1} → ${line.trim().slice(0, 100)}`);
