@@ -4,6 +4,28 @@
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 2.4.8 (2026-12-17)
+
+适配 DSH Desktop **0.3.0-rc.3**（随桌面端分发的 `dsh` 0.3 系列）。没有改动协议转换或账号池调度，这次修的是“0.2 的插件装不进／读错设置”的三处兼容性问题。
+
+### 症状
+
+- 安装器直接拒绝 `dsh-rotakit@2.4.7`：声明支持到 `<0.3.0-0`，而宿主是 `0.3.0-rc.3`。
+- 即使绕过安装器，`dsh.client.inject` 仍声明了两个 0.3 客户端已不存在的包：`dsh-client-ui-settings-plugins`、`dsh-client-ui-primitives`。插件实际只加载 `react`，注册的是 `main`／`sidebar.panellist` 槽位和中英语言包。
+- `apply()` 把设置命名空间写死为 `llm-rotakit`。DSH 0.3 用 Cordis 条目的实际 `options.id` 投影 `Config`；桌面宿主的条目可能是 `include:dsh-rotakit`，此时读配置、写设置、模型发现会指向错误的命名空间，出现“原生表单能显示但修改不生效/模型启用列表不更新”。
+
+### 修复
+
+- `lib/index.js`：`apply()` 从 `ctx.fiber?.entry?.options?.id` 取实际条目 id（空值回退历史常量 `llm-rotakit`）；设置读取、`settings/document-updated` 过滤、旧版 `installSection`、`update()` 写入、`registerConfigurableProviders` 和 `registerModelDiscovery` 统一使用该 id。0.3 没有 `installSection` 是正常路径，不再误报“卡片不会挂载”。
+- `package.json`：三个宿主 peer 的声明范围追加 `>=0.3.0-rc.1 <0.4.0-0`；从 `dsh.client.inject` 删除两个不存在的客户端包，保留实际需要的 `settings`、`slots`、`locale`；版本升到 `2.4.8`。
+
+### 验证
+
+- 用桌面端自带的 DSH 0.3.0-rc.3 引擎在隔离 profile 中加载真实安装副本，重启后日志出现 `dsh-rotakit: providers registered`；`/plugins/dsh-rotakit/status` 与 `/version` 均为 200。
+- 无头 Chrome 打开界面：侧栏出现「RotaKit 账号池」，点击后 `.rk-root` 成功渲染（25 个模型、设置标签、区域切换），无运行时异常、控制台错误或失败请求。
+- 通过插件自身 HTTP 接口保存 global 区域模型选择，返回 200；设置 revision 增加、磁盘中的 `modelSelectionGlobal` 与请求一致，随后 `status?region=global` 显示所选模型 `enabled: true`、自定义上下文生效，另一区域不受影响。
+- 不再对真实桌面的 `profiles/desktop` 或个人账号数据做任何写入；没有推送或发布。
+
 ## 2.4.7 (2026-12-03)
 
 这一版修 **`code 11128`**，而且推翻了 2.4.5 对它的全部归因。
